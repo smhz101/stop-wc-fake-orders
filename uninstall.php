@@ -8,7 +8,7 @@ $options = array(
   'enable_js_challenge','enable_honeypot','enable_hmac','hmac_secret','window_seconds',
   'ip_rate_limit','email_rate_limit','logs_max','use_redis','redis_host','redis_port',
   'redis_auth','redis_db','log_to_error_log','webhook_url','captcha_enabled',
-  'captcha_after_soft_blocks','bypass_tokens','soft_deny_cidrs','enable_api_hit_logging',
+  'captcha_after_soft_blocks','captcha_block_checkout','bypass_tokens','soft_deny_cidrs','enable_api_hit_logging',
   'api_hits_max','store_api_write_rate_limit','store_api_mode','store_api_rate_limit',
   'logs','api_hits'
 );
