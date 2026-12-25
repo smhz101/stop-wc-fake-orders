@@ -274,7 +274,7 @@ class SWFO_Plugin {
 		} else {
 			add_action( 'woocommerce_blocks_loaded', array( $this, 'register_store_api_fields' ) );
 		}
-		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_block_checkout' ) );
+		add_filter( 'render_block_woocommerce/checkout', array( $this, 'enqueue_block_checkout' ) );
 
 		// Success resets: when order paid/placed successfully, reset counters for buyer
 		add_action( 'woocommerce_thankyou', array( $this, 'success_reset_by_order_id' ) );
@@ -3046,15 +3046,19 @@ class SWFO_Plugin {
 	/**
 	 * Load the honeypot and CAPTCHA fields for the block checkout.
 	 *
+	 * Runs when the block is rendered, so it also works when the checkout sits
+	 * in a synced pattern or a template, where has_block() does not see it.
+	 *
 	 * @since 2.4.0
 	 *
-	 * @return void
+	 * @param string $content Rendered block.
+	 * @return string The same content.
 	 */
-	public function enqueue_block_checkout() {
+	public function enqueue_block_checkout( $content ) {
 		$honeypot = (bool) get_option( SWFO_Opt::k( 'enable_honeypot' ), true );
 		$captcha  = $this->block_captcha_on();
-		if ( ( ! $honeypot && ! $captcha ) || ! function_exists( 'has_block' ) || ! has_block( 'woocommerce/checkout' ) ) {
-			return;
+		if ( ( ! $honeypot && ! $captcha ) || wp_script_is( 'swfo-block-checkout', 'enqueued' ) ) {
+			return $content;
 		}
 		$data = array(
 			'honeypot' => $honeypot,
@@ -3070,6 +3074,7 @@ class SWFO_Plugin {
 		}
 		wp_enqueue_script( 'swfo-block-checkout', SWFO_URL . 'assets/js/block-checkout.js', array( 'wp-data', 'wc-blocks-data-store' ), SWFO_VER, true );
 		wp_add_inline_script( 'swfo-block-checkout', 'window.swfoCheckout = ' . wp_json_encode( $data ) . ';', 'before' );
+		return $content;
 	}
 
 	/**
