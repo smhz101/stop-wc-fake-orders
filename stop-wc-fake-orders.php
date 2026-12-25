@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Stop WooCommerce Fake Orders
  *  Description: Edge gate + IP/CIDR allowlist + optional HMAC + Redis-backed IP/email rate limits/bans + REST abuse protection + JS cookie + honeypot + success-resets + admin UI + logs export + per-route exemptions + header bypass + optional CAPTCHA-after-soft-block + CIDR soft deny (429). Single file.
- * Version: 2.3.0
+ * Version: 2.4.0
  * Author: Muzammil
  * Text Domain: stop-woocommerce-fake-orders
  * Domain Path: /languages
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 if ( ! defined( 'SWFO_VER' ) ) {
-	define( 'SWFO_VER', '2.3.0' );
+	define( 'SWFO_VER', '2.4.0' );
 }
 
 if ( ! defined( 'SWFO_FILE' ) ) {
@@ -176,6 +176,7 @@ class SWFO_Plugin {
 		// CAPTCHA after N soft blocks (math captcha)
 		'captcha_enabled'            => true,
 		'captcha_after_soft_blocks'  => 3,
+		'captcha_block_checkout'     => false, // Math CAPTCHA on the block checkout (needs the field on the page)
 		// Bypass header token for trusted S2S (distinct from API keys)
 		'bypass_tokens'              => array(),            // ['token_name' => 'plain-or-hash']
 		// CIDR soft-deny (429), separate from allowlist
@@ -266,6 +267,14 @@ class SWFO_Plugin {
 		add_action( 'woocommerce_after_order_notes', array( $this, 'checkout_fields' ) );
 		add_action( 'woocommerce_checkout_process', array( $this, 'checkout_validate' ) );
 		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_js' ) );
+
+		// Block checkout: accept our fields and print them on the page.
+		if ( did_action( 'woocommerce_blocks_loaded' ) ) {
+			$this->register_store_api_fields();
+		} else {
+			add_action( 'woocommerce_blocks_loaded', array( $this, 'register_store_api_fields' ) );
+		}
+		add_action( 'wp_enqueue_scripts', array( $this, 'enqueue_block_checkout' ) );
 
 		// Success resets: when order paid/placed successfully, reset counters for buyer
 		add_action( 'woocommerce_thankyou', array( $this, 'success_reset_by_order_id' ) );
@@ -1618,6 +1627,17 @@ class SWFO_Plugin {
 								<p class="description">
 									<?php echo esc_html__( 'Simple math challenge appears only after repeated suspicious activity (soft blocks).', 'stop-woocommerce-fake-orders' ); ?>
 								</p>
+								<label>
+									<input
+										type="checkbox"
+										name="captcha_block_checkout"
+										<?php checked( get_option( SWFO_Opt::k( 'captcha_block_checkout' ), false ) ); ?>
+									/>
+									<?php echo esc_html__( 'Ask for the CAPTCHA on the block checkout too', 'stop-woocommerce-fake-orders' ); ?>
+								</label>
+								<p class="description">
+									<?php echo esc_html__( 'Test it on staging first. Express buttons (Apple Pay, Google Pay) and mobile or headless apps that place orders through the Store API cannot answer it, so leave this off if you use them.', 'stop-woocommerce-fake-orders' ); ?>
+								</p>
 							</td>
 						</tr>
 					</table>
@@ -2288,6 +2308,7 @@ class SWFO_Plugin {
 	 * - use_redis
 	 * - log_to_error_log
 	 * - captcha_enabled
+	 * - captcha_block_checkout
 	 * - enable_api_hit_logging
 	 *
 	 * Special handling:
@@ -2365,6 +2386,7 @@ class SWFO_Plugin {
 			'use_redis',
 			'log_to_error_log',
 			'captcha_enabled',
+			'captcha_block_checkout',
 			'enable_api_hit_logging',
 		);
 
@@ -2706,7 +2728,9 @@ class SWFO_Plugin {
 		}
 
 		// Allow Woo Admin (analytics) + any trusted admin REST calls
-		if ( $this->is_trusted_admin_request( $request ) ) {
+		// A REST nonce alone is not enough to place an order: every visitor gets one with the page.
+		$places_order = $this->is_store_checkout_order( $request );
+		if ( $this->is_trusted_admin_request( $request ) && ( ! $places_order || $this->is_shop_manager() ) ) {
 			return $result;
 		}
 		// Explicitly exempt Woo Analytics (browser, nonce-authenticated)
@@ -2720,7 +2744,7 @@ class SWFO_Plugin {
 			$mode   = get_option( SWFO_Opt::k( 'store_api_mode' ), 'same-origin' );
 			$method = $request->get_method();
 			// Treat cart/checkout as sensitive: apply to ALL methods.
-			$is_cart = ( strpos( $route, '/wc/store/cart/' ) !== false ) || ( strpos( $route, '/wc/store/checkout' ) !== false );
+			$is_cart = (bool) preg_match( '#^/wc/store(?:/v\d+)?/(?:cart|checkout)(?:/|$)#', $route );
 
 			if ( $mode === 'same-origin' ) {
 				if ( ! $this->is_same_origin( $request ) ) {
@@ -2835,6 +2859,14 @@ class SWFO_Plugin {
 			return new WP_Error( 'swfo_rl', 'Too many requests', array( 'status' => 429 ) );
 		}
 
+		// Orders placed through the Store API (block checkout).
+		if ( $places_order ) {
+			$blocked = $this->store_checkout_validate( $request, $ip, $win );
+			if ( $blocked ) {
+				return $blocked;
+			}
+		}
+
 		// Checkout/order creation protections (REST).
 		if ( preg_match( '#/orders#', $route ) && $request->get_method() === 'POST' ) {
 
@@ -2900,6 +2932,144 @@ class SWFO_Plugin {
 		}
 
 		return $result;
+	}
+
+	/**
+	 * Whether the current user manages the shop or the site.
+	 *
+	 * @since 2.4.0
+	 *
+	 * @return bool
+	 */
+	private function is_shop_manager() {
+		return current_user_can( 'manage_woocommerce' ) || current_user_can( 'manage_options' );
+	}
+
+	/**
+	 * Whether the request places an order through the Store API.
+	 *
+	 * Matches the versioned and the old unversioned route, and paying for an
+	 * existing order (/checkout/{id}).
+	 *
+	 * @since 2.4.0
+	 *
+	 * @param WP_REST_Request $request REST request.
+	 * @return bool
+	 */
+	private function is_store_checkout_order( $request ) {
+		return 'POST' === $request->get_method()
+			&& (bool) preg_match( '#^/wc/store(?:/v\d+)?/checkout(?:/\d+)?/?$#', $request->get_route() );
+	}
+
+	/**
+	 * Honeypot, email limit and CAPTCHA for orders placed through the Store API.
+	 *
+	 * The same checks as the checkout form. Our fields arrive in extensions.swfo.
+	 *
+	 * @since 2.4.0
+	 *
+	 * @param WP_REST_Request $request REST request.
+	 * @param string          $ip      Client IP.
+	 * @param int             $win     Rate limit window in seconds.
+	 * @return WP_Error|null Error to stop the order, or null.
+	 */
+	private function store_checkout_validate( $request, $ip, $win ) {
+		$extensions = $request->get_param( 'extensions' );
+		$fields     = is_array( $extensions ) && isset( $extensions['swfo'] ) ? (array) $extensions['swfo'] : array();
+
+		if ( get_option( SWFO_Opt::k( 'enable_honeypot' ), true ) && ! empty( $fields['hp'] ) ) {
+			$this->log( 'hp_store', 'ip:' . $ip );
+			return new WP_Error( 'swfo_hp', __( 'Checkout validation failed.', 'stop-woocommerce-fake-orders' ), array( 'status' => 403 ) );
+		}
+
+		$billing = $request->get_param( 'billing_address' );
+		$email   = is_array( $billing ) && isset( $billing['email'] ) && is_string( $billing['email'] ) ? strtolower( trim( $billing['email'] ) ) : '';
+		if ( '' !== $email ) {
+			$ecount = $this->incr( 'email:' . $email, $win + wp_rand( 0, 3 ) );
+			if ( $ecount > (int) get_option( SWFO_Opt::k( 'email_rate_limit' ), 10 ) ) {
+				$this->log( 'rate_email_store', "email=$email ip=$ip c=$ecount" );
+				return new WP_Error( 'swfo_rl_email', __( 'Too many attempts. Please try later.', 'stop-woocommerce-fake-orders' ), array( 'status' => 429 ) );
+			}
+		}
+
+		if ( $this->block_captcha_on() && ! $this->captcha_verify( $fields['captcha'] ?? '', $fields['captcha_nonce'] ?? '' ) ) {
+			$this->log( 'captcha_store_fail', 'ip:' . $ip );
+			return new WP_Error( 'swfo_need_captcha', __( 'Please solve the anti-bot check correctly.', 'stop-woocommerce-fake-orders' ), array( 'status' => 403 ) );
+		}
+
+		return null;
+	}
+
+	/**
+	 * Whether the block checkout asks for the CAPTCHA.
+	 *
+	 * @since 2.4.0
+	 *
+	 * @return bool
+	 */
+	private function block_captcha_on() {
+		return get_option( SWFO_Opt::k( 'captcha_enabled' ), true ) && get_option( SWFO_Opt::k( 'captcha_block_checkout' ), false );
+	}
+
+	/**
+	 * Tell the Store API about our checkout fields, so it accepts them.
+	 *
+	 * @since 2.4.0
+	 *
+	 * @return void
+	 */
+	public function register_store_api_fields() {
+		if ( ! function_exists( 'woocommerce_store_api_register_endpoint_data' ) ) {
+			return;
+		}
+		woocommerce_store_api_register_endpoint_data(
+			array(
+				'endpoint'        => 'checkout',
+				'namespace'       => 'swfo',
+				'schema_callback' => static function () {
+					$field = array(
+						'type'     => 'string',
+						'context'  => array(),
+						'optional' => true,
+					);
+					return array(
+						'hp'            => $field + array( 'description' => 'Must stay empty.' ),
+						'captcha'       => $field + array( 'description' => 'Answer to the anti-bot check.' ),
+						'captcha_nonce' => $field + array( 'description' => 'Token of the anti-bot check.' ),
+					);
+				},
+				'schema_type'     => ARRAY_A,
+			)
+		);
+	}
+
+	/**
+	 * Load the honeypot and CAPTCHA fields for the block checkout.
+	 *
+	 * @since 2.4.0
+	 *
+	 * @return void
+	 */
+	public function enqueue_block_checkout() {
+		$honeypot = (bool) get_option( SWFO_Opt::k( 'enable_honeypot' ), true );
+		$captcha  = $this->block_captcha_on();
+		if ( ( ! $honeypot && ! $captcha ) || ! function_exists( 'has_block' ) || ! has_block( 'woocommerce/checkout' ) ) {
+			return;
+		}
+		$data = array(
+			'honeypot' => $honeypot,
+			'captcha'  => null,
+			'label'    => __( 'Anti-bot check:', 'stop-woocommerce-fake-orders' ),
+		);
+		if ( $captcha ) {
+			$q               = $this->captcha_issue();
+			$data['captcha'] = array(
+				'question' => $q['a'] . ' ' . str_replace( array( '-', '*' ), array( '−', '×' ), $q['op'] ) . ' ' . $q['b'],
+				'nonce'    => $q['n'],
+			);
+		}
+		wp_enqueue_script( 'swfo-block-checkout', SWFO_URL . 'assets/js/block-checkout.js', array( 'wp-data', 'wc-blocks-data-store' ), SWFO_VER, true );
+		wp_add_inline_script( 'swfo-block-checkout', 'window.swfoCheckout = ' . wp_json_encode( $data ) . ';', 'before' );
 	}
 
 	/**
@@ -3238,7 +3408,7 @@ class SWFO_Plugin {
 	 */
 	private function is_trusted_admin_request( $request ) {
 		if ( function_exists( 'is_user_logged_in' ) && is_user_logged_in() ) {
-			if ( current_user_can( 'manage_woocommerce' ) || current_user_can( 'manage_options' ) ) {
+			if ( $this->is_shop_manager() ) {
 				return true;
 			}
 		}
@@ -3679,7 +3849,8 @@ class SWFO_Plugin {
 	 * @return bool True if the answer is correct and nonce is valid, false otherwise.
 	 */
 	private function captcha_verify( $ans, $nonce, $op = '+' ) {
-		if ( ! $ans || ! $nonce ) {
+		// "0" is a correct answer, for example 3 - 3.
+		if ( ! is_scalar( $ans ) || ! is_scalar( $nonce ) || ! $nonce || ! is_numeric( trim( (string) $ans ) ) ) {
 			return false;
 		}
 		$ans = (int) $ans;
